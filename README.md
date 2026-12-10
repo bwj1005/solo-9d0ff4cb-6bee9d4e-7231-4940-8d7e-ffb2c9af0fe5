@@ -1,18 +1,36 @@
-# 录波台主线程换核诊断 API
+# 录波台诊断 API：主线程换核 + 多批复核内存上限
 
-给录波台主线程换核后，技师需要查清**旧核能否腾给别的工位**。本项目交付一个
-可实跑的诊断 API：它启动随服务一起交付的**自有 Linux ELF 样例**
+本项目交付一个**可实跑的诊断 API**，它启动随服务一起交付的**自有 Linux ELF 样例**
 （`sample/recorder`，C 源码 `sample/recorder_sample.c`，静态链接 x86-64），
-每轮从服务实测可用逻辑核中选两个不同核作为**旧核 / 新核**，完整复现
-“主线程 + 采样线程起初只在旧核 → 第 4 帧约 200 ms 期间请求迁移 →
-满足确认条件才确认 → 采样线程创建复核线程”的全过程，并报告所有实测数据。
+包含两条相互独立、都在本仓库真实跑通的诊断主线：
 
-- 纯 Python 标准库 API（无第三方依赖），单文件中文控制台页面
-- 迁移由 ELF 内部真实调用 `sched_setaffinity(2)` 完成；API 另用
-  `os.sched_getaffinity(TID)` **独立实测**每条线程的允许核，与 ELF 自报交叉核对
-- 两种迁移模式：`main_only`（只迁主线程）与 `group`（主线程 + 采样线程整组迁移）
-- 可用核少于 2 时，API 明确返回 `runnable=false / status=not_runnable` 与中文说明
+1. **主线程换核诊断**（原有能力）：每轮从服务实测可用逻辑核中选两个不同核作为
+   **旧核 / 新核**，完整复现“主线程 + 采样线程起初只在旧核 → 第 4 帧约 200 ms
+   期间请求迁移 → 满足确认条件才确认 → 采样线程创建复核线程”的全过程，并报告
+   所有实测数据。迁移由 ELF 内部真实调用 `sched_setaffinity(2)` 完成；API 另用
+   `os.sched_getaffinity(TID)` **独立实测**每条线程的允许核，与 ELF 自报交叉核对。
+   两种迁移模式：`main_only` / `group`；可用核少于 2 时明确返回
+   `runnable=false / status=not_runnable`。
+
+2. **多批复核诊断（新增）**：针对“录波台常驻进程虚拟内存上限设为 **48 MiB** 后，
+   复核线程算完每批 **4 个整数的和值**即退、驻留内存未涨，连跑几批却建不出新复核
+   线程”的现场，新增 `service/review.py` 与 ELF 的 `--review-batches` 场景：
+   每轮传 **8 批帧值**与采样/复核耗时，同一采样线程逐批采样后启动复核；API 以
+   `setrlimit(RLIMIT_AS, 48MiB)` 给 ELF 子进程施加真实上限，并独立轮询
+   `/proc/<pid>/status`。
+   - **原样试跑**（`sample_ms=10, review_ms=5, lifecycle=as_is`，同步接口）：
+     稳定复现前 4 批出和值、**第 5 批 `pthread_create` 失败**，失败当时 API 实测
+     **存活线程 2 条（≤3）、RSS ≈ 0.98 MiB（<16）、VmSize ≈ 41.2 MiB（>36 且
+     ≤48）**，返回 `first_failed_batch` 与完整实测快照。
+   - **稳态试跑**（`sample_ms=30, review_ms=150, lifecycle=steady`，异步 run）：
+     8 批采完（实测 ≈ 241 ms ≤ 500 ms）即返回 `round_id`；慢复核在途时
+     `GET /api/runs/<round_id>` 逐批区分 `sum_ready / reviewing / sampled /
+     create_failed`；在途期间 `POST /api/diagnose` 仍 ≈ 0.37 s 立即返回；收尾后
+     8 批和值齐全，虚拟内存峰值 ≈ **17.2 MiB（≤48）**，ELF 退出码 0、无残留进程。
+
+- 纯 Python 标准库 API（无第三方依赖），单文件中文控制台页面（含多批复核面板）
 - 提供 `Dockerfile` + `docker-compose.yml`，可 `docker compose up --build` 启动
+- 全部结论均为真实进程/真实内核调用实测，不是模拟数据
 
 ---
 
@@ -77,25 +95,32 @@ API(HTTP/CLI)                 ELF sample/recorder                内核
 ├── Dockerfile                 # 多阶段镜像：gcc 编译 ELF + python:3.12-slim 跑 API
 ├── docker-compose.yml          # docker compose up --build，端口 8080
 ├── .dockerignore
-├── Makefile                   # build-elf / run / test / verify / docker-up
+├── Makefile                   # build-elf / run / test / verify / review-as-is / review-steady / docker-up
 ├── README.md
 ├── sample/
-│   ├── recorder_sample.c      # 自有 Linux ELF 样例源码（协议 + 三线程 + 亲和性）
+│   ├── recorder_sample.c      # 自有 Linux ELF 样例源码（换核协议 + --review-batches 多批复核场景）
 │   └── recorder                # 已编译的静态链接 x86-64 ELF（随服务交付，本机实跑用）
 ├── service/
 │   ├── __init__.py
-│   ├── sample_proc.py         # ELF 子进程、JSON Lines 协议、affinity 实测、ELF 头解析
-│   ├── orchestrator.py        # 选核、闸门、时序、报告、<2 核判定
-│   ├── server.py               # stdlib HTTP API + 控制台静态页 + 信号处理
-│   └── cli.py                  # python -m service.cli（含报告不变量校验）
+│   ├── sample_proc.py         # 换核场景：ELF 子进程、JSON Lines 协议、affinity 实测、ELF 头解析
+│   ├── orchestrator.py        # 换核编排：选核、闸门、时序、报告、<2 核判定
+│   ├── review.py              # 多批复核：RLIMIT_AS 48MiB、/proc 内存实测、失败快照、异步 run 注册表、契约校验
+│   ├── review_cli.py          # 多批复核 CLI：python3 -m service.review_cli --profile as_is|steady
+│   ├── review_runner.py       # review.py 兼容 re-export 入口
+│   ├── batch_review.py        # review.py 兼容 re-export 入口（run_review_batches 等别名）
+│   ├── server.py               # stdlib HTTP API + 控制台静态页 + 信号处理（含复核路由与 /api/runs 进度）
+│   └── cli.py                  # python -m service.cli（换核报告不变量校验）
 ├── web/
-│   └── index.html             # 离线可用的中文诊断控制台（原生 JS，无 CDN）
+│   └── index.html             # 离线可用的中文诊断控制台（原生 JS，无 CDN；含多批复核面板）
 ├── scripts/
 │   ├── build_sample.sh         # 编译 ELF（默认用 /usr/bin/gcc，避免沙箱 cc 包装器）
-│   ├── check_report.py        # 报告契约校验器（可接文件或 stdin）
-│   └── verify.sh              # 一键全量验证（单测+CLI+HTTP+单核实例）
+│   ├── check_report.py        # 换核报告契约校验器（可接文件或 stdin）
+│   ├── check_review_report.py # 多批复核报告契约校验器（as_is/steady 两套阈值）
+│   ├── verify_review_api.py   # 对已启动服务跑两条 trial 的 HTTP 全流程断言
+│   └── verify.sh              # 一键全量验证（编译 + 27 个 unittest + CLI + HTTP + 单核 + 多批复核）
 └── tests/
-    └── test_diagnose.py       # 14 个 unittest：ELF 产物、选核、两轮契约、HTTP、单核
+    ├── test_diagnose.py       # 15 个 unittest：ELF 产物、选核、两轮契约、HTTP、单核
+    └── test_review_batches.py # 12 个 unittest：as_is 阈值、steady 8 和值/峰值、异步进度、并发、别名、400
 ```
 
 ---
@@ -139,13 +164,25 @@ python3 -m service.cli --mode main_only     # 只迁主线程一轮
 python3 -m service.cli --mode group         # 整组迁移一轮
 python3 -m service.cli --mode both          # 两种各一轮（默认）
 python3 scripts/check_report.py /tmp/report.json
+
+# 多批复核诊断（48MiB 虚拟内存上限，详见第 7 节）
+python3 -m service.review_cli --profile as_is    # 原样 10/5：复现第 5 批建线程失败
+python3 -m service.review_cli --profile steady    # 稳态 30/150：8 批和值齐全
+python3 scripts/check_review_report.py /tmp/review_asis.json
 ```
 
-一键全量验证（编译 + 14 个测试 + CLI + HTTP curl + 单核实例）：
+一键全量验证（编译 + 27 个 unittest + 换核 CLI/HTTP + 单核实例 + 多批复核 CLI/HTTP）：
 
 ```bash
 bash scripts/verify.sh
-make verify        # 等价
+make verify        # 等价（verify.sh 第 6 阶段会跑 scripts/verify_review_api.py）
+```
+
+只校验已启动服务上的多批复核 API（两条 trial + 并发）：
+
+```bash
+python3 scripts/verify_review_api.py --base-url http://127.0.0.1:8080
+make verify-review BASE_URL=http://127.0.0.1:8080
 ```
 
 ---
@@ -213,6 +250,11 @@ curl -s "http://localhost:8080/api/diagnose?mode=group"
 
 ### `GET /api/runs` / `GET /api/runs/<round_id>`
 最近 32 条诊断记录摘要；单轮完整报告按 `round_id` 缓存可查。
+**多批复核 run 也注册在同一存储**：异步复核 run 在途时
+`GET /api/runs/<round_id>` 返回 `kind=review_run_live` 的逐批实时进度
+（`batches[].state ∈ pending/sampling/sampled/reviewing/sum_ready/create_failed`
+与 `counts`/`reviewing_batches`/`sum_ready_batches`/当前与峰值内存），收尾后返回
+`kind=review_batches_report` 完整报告。多批复核的专用端点与字段见**第 7 节**。
 
 ### 响应关键字段（单轮报告）
 
@@ -306,15 +348,30 @@ taskset -c 0 python3 -m service.cli --mode both
 在交付环境（Debian 12 / Linux 6.8 / x86-64，服务亲和性 0-15，cgroup CPU 配额
 2 核）中已真实运行（非模拟）：
 
-- `scripts/build_sample.sh`：gcc 12.2 编译出 `sample/recorder`，
-  `file` 确认为 **ELF 64-bit LSB executable, x86-64, statically linked**，
-  sha256 `6e3e502e…09900ae27`（851 KB）。
-- `python3 -m unittest discover -s tests`：**14/14 通过**，含两种模式真实轮次、
-  指定核、both 聚合、HTTP 全路由、以及把测试进程亲和性收缩到单核后
-  `run_diagnosis` 返回 `not_runnable` 的用例。
-- `scripts/verify.sh`：全部检查通过（单测、CLI both、8080/18080 HTTP curl、
-  `taskset -c 0` 的 18081 单核实例）。
-- 典型实测数据（多次运行稳定）：
+- `scripts/build_sample.sh`：gcc 12.2 编译出 `sample/recorder`（含换核与
+  `--review-batches` 两套场景），`file` 确认为 **ELF 64-bit LSB executable,
+  x86-64, statically linked**，当前交付产物 sha256
+  `782122e5…1381b55db`（959 KiB / 981664 字节）。
+- `python3 -m unittest discover -s tests`：**27/27 通过**
+  （`test_diagnose.py` 15 个 + `test_review_batches.py` 12 个），含两种换核模式
+  真实轮次、指定核、both 聚合、HTTP 全路由、单核收缩 `not_runnable`，以及
+  多批复核 as_is 阈值、steady 8 和值/48MiB 峰值、异步轮询状态混合、慢复核期间
+  `/api/diagnose` 并发可用、路由别名与 400/404。
+- `scripts/verify.sh`：6 个阶段全部通过（编译、27 个单测、换核 CLI both 与
+  check_report、18080 HTTP curl、`taskset -c 0` 的 18081 单核实例、第 6 阶段
+  多批复核 CLI 两条 trial + `verify_review_api.py` 27 项 HTTP 断言），退出码 0，
+  收尾后无残留 `recorder` / `service.server` 进程。
+- 多批复核场景的典型实测数据（多次运行稳定，详见第 7 节）：
+  - **as_is（10/5，48 MiB RLIMIT_AS）**：前 4 批和值 40/70/100/130 正确；
+    首个失败批号恒为 **第 5 批**（errno=11）；失败当时 API 独立实测
+    **Threads=2、VmRSS≈0.98 MiB、VmSize≈41.19 MiB**，与 ELF 自报差 ≤8 KiB；
+    内存峰值 41.20 MiB；ELF 退出码 0、无残留。
+  - **steady（30/150）**：8 批采样段实测 **≈240.7 ms（≤500）**，POST
+    `/api/review-runs` 约 0.25 s 即返回 `round_id`；轮询完整观察到
+    “第 k 批复核中 + 前 k-1 批已出和值”的推进；8 批和值 40…250 齐全；
+    虚拟内存峰值 **17.176 MiB（≤48）**；在途并发 `POST /api/diagnose
+    main_only` 约 **0.37 s** 返回 confirmed；收尾 exit_code=0、残留进程 0。
+- 换核场景典型实测数据（多次运行稳定）：
   - 第 4 帧实测 **≈ 200.06–200.07 ms**；确认发生在第 4 帧开始后约 26 ms、
     发起后 **≈ 2.1–2.2 ms**（2 次闸门轮询）；确认时第 4 帧**未完成**
     （完成时刻晚于确认约 **172 ms**）。
@@ -350,3 +407,206 @@ taskset -c 0 python3 -m service.cli --mode both
    评估系统其他进程、内核中断、驱动线程与其他容器的占用。报告文案已注明这一边界。
 6. **架构**：当前交付的 ELF 为 x86-64 Linux；在其他架构上需用对应工具链
    重新运行 `scripts/build_sample.sh`（Python API 与协议与架构无关）。
+
+---
+
+## 7. 多批复核诊断 API（48 MiB 虚拟内存上限，新增）
+
+### 7.1 现场与根因（本仓库用真实线程/真实 rlimit 复现）
+
+录波台常驻进程把虚拟内存上限设为 **48 MiB**（等价
+`setrlimit(RLIMIT_AS, {48MiB,48MiB})`）后：复核线程每批只算 4 个整数的和、
+算完即退；`VmRSS`（驻留）几乎不涨；但连跑几批后 `pthread_create` 开始失败，
+新复核线程建不出来。
+
+根因是**线程栈虚拟地址空间的累积保留**，与驻留内存无关：
+
+- glibc 对每个 `pthread_create` 按默认栈大小（x86-64 约 8 MiB）`mmap` 一块
+  栈虚拟映射（含 guard 页），这部分立即计入 `VmSize` 并受 `RLIMIT_AS` 约束；
+  栈页只有真正触碰的部分才计入 `VmRSS`（复核只做一次 4 整数求和，故 RSS < 2 MiB）。
+- 原样录波台代码创建的是**可 join** 复核线程，采样线程每批创建后**从不
+  `pthread_join`**。线程函数返回后内核任务消失（`/proc/<pid>/status` 的
+  `Threads` 回落为 main+sampler=2），但栈/TCB 的虚拟映射要等到
+  `pthread_join` 才回收 —— 于是 `VmSize` 每批近似 +8 MiB：
+
+  | 时点（as_is，10/5 ms，48 MiB 上限） | VmSize | VmRSS | Threads |
+  |---|---|---|---|
+  | 主线程启动 | ≈ 1.1 MiB | ≈ 0.8 MiB | 1 |
+  | 采样线程建好 | ≈ 9.2 MiB | ≈ 0.8 MiB | 2 |
+  | 第 1~4 批复核各建 1 个未 join 线程后 | 17.2 / 25.2 / 33.2 / 41.2 MiB | ≈ 0.9 MiB | 2（复核均已退出） |
+  | **第 5 批 `pthread_create` 失败（errno=11 EAGAIN）当时** | **41.19 MiB** | **0.98 MiB** | **2** |
+  | 第 6~8 批继续尝试 | 同样失败，指标不变 | — | 2 |
+
+  题目给出的三条现场判据因此全部成立且有余量：存活线程 **≤ 3**（实测 2）、
+  驻留内存 **< 16 MiB**（实测 ≈ 0.98）、虚拟内存 **> 36 MiB**（实测 ≈ 41.2，
+  且未越 48 MiB 上限）。
+- **修复稳态**（`lifecycle=steady`）：同一采样线程先把 8 批全部采完
+  （`sample_ms=30` 时实测采样段 ≈ **241 ms ≤ 500 ms**），再逐批创建复核线程并
+  **立即 `pthread_join`**；栈映射被回收或进入 glibc 栈缓存复用，`VmSize` 稳定在
+  ≈ **17.2 MiB**，8 批和值全部正确，峰值远低于 48 MiB。
+
+> 说明：本场景与第 1 节换核场景共用同一个 `sample/recorder` ELF，通过
+> `--review-batches` 进入独立场景；两条路径的代码互不影响，原有 15 个换核测试
+> 与 `scripts/verify.sh` 全部保持通过。
+
+### 7.2 ELF 协议（`sample/recorder_sample.c` 内 `rb_*`）
+
+```bash
+sample/recorder --review-batches \
+  --batches 8 --sample-ms 10 --review-ms 5 \
+  --lifecycle as_is|steady \
+  --vmem-limit-mib 48 \
+  --values "10,20,7,3;20,40,7,3;...;80,160,7,3"   # 8 批 × 4 整数，; 分批 , 分整数；缺省内置确定性帧值
+```
+
+- 服务端在 `subprocess.Popen(..., preexec_fn=setrlimit(RLIMIT_AS,48MiB))`
+  中给 ELF 子进程施加真实上限；ELF 的 `review_ready` 事件回读
+  `rlimit_as_soft/hard_kib=49152` 自证上限存在（脱离 API 直接跑 ELF 时，
+  `--vmem-limit-mib` 也会自行 `setrlimit`）。
+- stdout JSONL 事件：`review_ready`、`rb_sampler_ready`、
+  `batch_sample_start/done`（带本批帧值与实测采样时长）、
+  `sampling_complete`（steady 的“8 批采完”边界，带 `total_ms/within_budget`）、
+  `review_create_attempt`、`review_created`、`review_start`（复核 TID）、
+  `review_sum`（本批 4 值、**和值**、实测复核时长 —— 和值已出信号）、
+  `review_create_failed`（`batch/errno/error` + 失败当时 ELF 自读
+  `/proc/self/status` 的 `snapshot{vsize_kib,vsize_mib,rss_kib,rss_mib,threads}`）、
+  `review_run_complete`（各批成功/失败列表、`sums`、`first_failed_batch`、末态快照）、
+  `bye`。stdin 仍收 `{"cmd":"shutdown"}` 优雅退出。
+
+### 7.3 API 端点
+
+基础地址同为 `http://<host>:8080`，请求/响应均为 JSON；所有新端点也支持
+GET + query（数组参数可传 JSON 字符串或 `a,b,c,d;...` 文本）。
+
+| 方法/路径 | 语义 |
+|---|---|
+| `POST /api/review-diagnose` | **同步**跑完整轮并返回完整报告；默认 `lifecycle=as_is`（原样复现）。别名：`/api/review-diagnose/run`、`/api/review`、`/api/reviews`、`/api/batch-review`、`/api/batch-reviews`、`/api/review-batches`、`/api/review/batches`、`/api/diagnose/review`、`/api/diagnose/review-batches`、`/api/diagnose/batch-review` |
+| `POST /api/review-runs` | **异步**稳态 run：后台执行，等待“8 批采样全部完成”边界后立即返回带 `round_id` 的实时快照（默认 `lifecycle=steady`）。别名：`/api/review/runs`、`/api/review/start`、`/api/review/run`、`/api/review-batches/run`、`/api/batch-review/run`、`/api/batch-runs`、`/api/batch-review-runs`、`/api/review-batch-runs`、`/api/diagnose/review-runs`；**`POST /api/runs` 同义** |
+| `GET /api/runs/<round_id>` | 既有记录查询统一增强：复核 run 在途返回 `kind=review_run_live` 实时批次视图，收尾后返回完整报告 `kind=review_batches_report`。额外别名前缀：`/api/review-runs/<id>`、`/api/review/runs/<id>`、`/api/review-batch-runs/<id>` |
+| `GET /api/runs` | 列表合并换核历史与复核 run（含在途 live 摘要） |
+| `POST /api/diagnose` | 原换核接口不变；当请求带 `scenario=review_batches`（或 `sample_ms/review_ms/batches/frame_values` 等复核专属键）时自动转入复核诊断；带 `async=true` 或 `wait=sampling` 时走异步 run |
+
+请求参数（全部可选，非法值返回 HTTP 400 `{"error":"bad_request",...}`）：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `batches`（别名 `frame_values`/`values`/`batch_values`/`frames`） | 内置 8×4 确定性帧值 | 8 批、每批 4 个整数；可传 `[[..4],...]`、32 整数扁平数组、JSON 字符串或 `"a,b,c,d;..."` 文本 |
+| `sample_ms` | as_is 10 / steady 30 | 同一采样线程每批采样耗时（1..10000） |
+| `review_ms` | as_is 5 / steady 150 | 每批复核计算/模拟耗时（1..10000） |
+| `lifecycle` | 同步入口 `as_is`；异步入口 `steady` | `as_is`（别名 leak/buggy/unjoined/original…）或 `steady`（别名 fixed/joined/detached/sequential/two_phase…） |
+| `profile` | 无 | `as_is` = 10/5 预设；`steady` = 30/150 预设（显式时长仍可覆盖） |
+| `vmem_limit_mib`（或 `vmem_limit_bytes`） | `48` | 施加给 ELF 子进程的 `RLIMIT_AS` 上限 |
+
+### 7.4 两条标准 trial 的调用与实测结果
+
+**原样试跑（题目给定参数，同步）**
+
+```bash
+curl -s -X POST http://localhost:8080/api/review-diagnose \
+  -H 'Content-Type: application/json' \
+  -d '{"sample_ms":10,"review_ms":5}' | python3 -m json.tool
+```
+
+关键响应（本交付环境多次实跑稳定）：
+
+```jsonc
+{
+  "feature": "multi_batch_review", "status": "failure_reproduced",
+  "round_id": "rv-47395dc263f7", "lifecycle": "as_is",
+  "parameters": {"batch_count": 8, "integers_per_batch": 4,
+                 "sample_ms": 10, "review_ms": 5, "vmem_limit_mib": 48},
+  "vmem_limit": {"limit_mib": 48, "elf_reported_soft_kib": 49152,
+                 "elf_reported_hard_kib": 49152},
+  "sums": {"1": 40, "2": 70, "3": 100, "4": 130},
+  "succeeded_batches": [1, 2, 3, 4],
+  "failed_batches": [5, 6, 7, 8],
+  "first_failed_batch": 5,
+  "first_failure": {
+    "batch": 5, "errno": 11, "error": "Resource temporarily unavailable",
+    "api_measured": {"threads_alive": 2, "rss_mib": 0.977, "vsz_mib": 41.191},
+    "sample_self_reported": {"threads": 2, "rss_mib": 0.984, "vsize_mib": 41.199},
+    "checks": {"threads_le_3": true, "rss_lt_16_mib": true,
+               "vsz_gt_36_mib": true, "vsz_at_or_below_48_mib_cap": true,
+               "api_sample_metrics_consistent": true}
+  },
+  "memory": {"peak_vsz_mib": 41.199, "peak_rss_mib": 0.984},
+  "process": {"pid": 490, "exit_code": 0, "residual_process_count": 0}
+}
+```
+
+**稳态试跑（题目给定参数，异步 + 轮询）**
+
+```bash
+# 1) 发起：约 0.25 s 返回，此时 8 批采样已完成（sampling.total_ms≈241 ≤ 500）
+curl -s -X POST http://localhost:8080/api/review-runs \
+  -H 'Content-Type: application/json' \
+  -d '{"sample_ms":30,"review_ms":150}'
+# -> {"round_id":"rv-cd489d217653","status":"sampling_complete",
+#     "counts":{"sampled":8,"reviewing":0,"sum_ready":0}, ...}
+
+# 2) 慢复核在途时轮询：批次状态随时间推进
+watch -n 0.1 'curl -s http://localhost:8080/api/runs/rv-cd489d217653 | jq ".status,.counts,.reviewing_batches,.sum_ready_batches"'
+#    实测轨迹：第1批复核中(0 和值) → 第2批复核中(1 和值) → … → 第8批复核中(7 和值) → 全部 sum_ready
+
+# 3) 在途期间原换核诊断立即执行（实测 ≈ 0.37 s，未被后台 run 阻塞）
+curl -s -X POST http://localhost:8080/api/diagnose \
+  -H 'Content-Type: application/json' -d '{"mode":"main_only"}'
+
+# 4) 收尾后再查：8 批和值齐全、峰值 ≤48、退出干净
+curl -s http://localhost:8080/api/runs/rv-cd489d217653 | python3 -m json.tool
+```
+
+最终报告关键字段：`status=completed_all_sums`、`sums={1:40,...,8:250}`
+（与每批 `[k*10,k*20,7,3]` 求和一致；调用方传任意帧值时按实际值核对）、
+`sampling.total_ms≈240.7`、`memory.peak_vsz_mib=17.176`、
+`criteria.steady_all_8_sums/sampling_total_le_500ms/vmem_peak_le_48_mib/
+sample_exit_code_zero/no_residual_process` 全部为 true、
+`process.exit_code=0 / residual_process_count=0`。
+
+### 7.5 CLI、校验脚本与测试
+
+```bash
+# CLI 两条标准 trial（输出完整 JSON，并用 service.review.check_review_report 自检）
+python3 -m service.review_cli --profile as_is     # 10/5 原样复现
+python3 -m service.review_cli --profile steady     # 30/150 稳态
+python3 -m service.review_cli --sample-ms 10 --review-ms 5 --lifecycle as_is \
+  --batches-json '[[1,2,3,4],[5,6,7,8],[9,10,11,12],[1,1,1,1],[2,2,2,2],[3,3,3,3],[4,4,4,4],[5,5,5,5]]'
+
+# 报告契约校验（as_is 校失败阈值；steady 校 8 和值/500ms/48MiB/退出）
+python3 scripts/check_review_report.py /tmp/review_as_is.json
+
+# 对已启动服务做 27 项 HTTP 断言（两条 trial + 并发 /api/diagnose + 别名 + 400/404）
+python3 scripts/verify_review_api.py --base-url http://127.0.0.1:8080
+
+make review-as-is          # = python3 -m service.review_cli --profile as_is
+make review-steady         # = python3 -m service.review_cli --profile steady
+make verify-review BASE_URL=http://127.0.0.1:8080
+```
+
+- `tests/test_review_batches.py`（12 个用例）：ELF review 模式帮助、as_is
+  阈值与前缀和、steady 全和值/采样预算/峰值、profile 预设、自定义/扁平/文本帧值、
+  参数 400、HTTP 同步别名、异步 round_id 与在途状态混合观察、慢复核期间
+  `/api/diagnose` 并发成功、`/api/diagnose` 场景分发与 400、未知 run 404。
+- `scripts/verify.sh` 已扩为 6 个阶段，第 6 阶段执行上述 CLI 两条 trial 与
+  `verify_review_api.py`；本交付环境全量 **27/27 unittest 通过、verify.sh 退出 0**。
+
+### 7.6 Docker Compose
+
+`Dockerfile` 的 builder 阶段用与本机完全相同的
+`gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -pthread -static` 从
+`sample/recorder_sample.c` 编译含 `--review-batches` 场景的 ELF；runtime 镜像
+`python:3.12-slim-bookworm` 复制整个 `service/`（含 `review.py` 等新模块，纯标准库）
+与 `web/`。启动后第 7 节所有 curl 即可直接使用：
+
+```bash
+docker compose up --build -d
+docker compose logs -f recorder-diagnostic
+python3 scripts/verify_review_api.py --base-url http://localhost:8080
+docker compose down
+```
+
+> 本沙箱无 docker/podman 运行时，Compose 未在沙箱内实际执行；但镜像内编译命令与
+> 本机已验证的 `scripts/build_sample.sh` 一致，Python 侧仅用标准库且已在
+> Python 3.11 全量通过（镜像基础为 3.12，所用语法均带 `from __future__ import
+> annotations` 或为 3.11 兼容写法）。评测环境若提供 Docker，`docker compose up
+> --build` 后即可按 7.4 复现。

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>录波台换核诊断 API</title>
+<title>录波台诊断 API · 换核迁移 / 多批复核（48MiB 虚拟内存）</title>
 <style>
   :root {
     --bg: #0d1117; --panel: #161b22; --panel2: #1c2330; --line: #2d333b;
@@ -99,8 +99,8 @@
 </head>
 <body>
 <header>
-  <h1>🎛️ 录波台 · 主线程换核诊断</h1>
-  <span class="sub">自有 Linux ELF 样例实跑 · sched_setaffinity / sched_getaffinity 实测</span>
+  <h1>🎛️ 录波台 · 换核迁移 &amp; 多批复核诊断</h1>
+  <span class="sub">自有 Linux ELF 样例实跑 · sched_setaffinity 实测 · 48 MiB RLIMIT_AS 多批复核</span>
   <span style="flex:1"></span>
   <span id="svc-dot" class="dot"></span><span id="svc-status" class="sub">检查服务中…</span>
 </header>
@@ -142,6 +142,51 @@
       <div class="cores" id="cores-list"></div>
     </div>
   </section>
+
+  <section class="panel grid" style="margin-bottom:16px">
+    <h2>多批复核诊断 · 48 MiB 虚拟内存上限
+      <span class="tag">POST /api/review-diagnose · POST /api/review-runs</span></h2>
+    <div class="controls">
+      <div class="field">
+        <label>标准试跑</label>
+        <div class="radio-group" id="rv-preset-group">
+          <label><input type="radio" name="rvpreset" value="as_is" checked>原样复现 10/5</label>
+          <label><input type="radio" name="rvpreset" value="steady">稳态试跑 30/150</label>
+          <label><input type="radio" name="rvpreset" value="custom">自定义</label>
+        </div>
+      </div>
+      <div class="field">
+        <label>线程生命周期</label>
+        <select id="rv-lifecycle">
+          <option value="as_is">as_is · 不 join（复现建线程失败）</option>
+          <option value="steady">steady · 逐批 create+join（修复）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>采样 ms/批</label>
+        <input type="number" id="rv-sample-ms" value="10" min="1" max="10000" step="1">
+      </div>
+      <div class="field">
+        <label>复核 ms/批</label>
+        <input type="number" id="rv-review-ms" value="5" min="1" max="10000" step="1">
+      </div>
+      <div class="field">
+        <label>虚拟内存上限 MiB</label>
+        <input type="number" id="rv-vmem-mib" value="48" min="8" max="4096" step="1">
+      </div>
+      <div class="field">
+        <button class="primary" id="rv-run-btn">运行多批复核诊断</button>
+      </div>
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:10px">
+      每轮固定 <b>8 批 × 每批 4 个整数帧值</b>（未传帧值时用随仓 ELF 内置确定性值），
+      同一采样线程逐批采样后启动复核；API 以 <code>setrlimit(RLIMIT_AS)</code>
+      给 ELF 子进程施加 48 MiB 上限，并独立轮询 <code>/proc/&lt;pid&gt;/status</code>
+      实测线程数 / 驻留 / 虚拟内存。稳态流程采完 8 批即返回 <code>round_id</code>，
+      可在下方实时看到“已出和值 / 复核中”批次推进。
+    </div>
+  </section>
+  <section id="review-result-area" style="margin-bottom:22px"></section>
 
   <section id="result-area"></section>
 
@@ -347,6 +392,212 @@ $('#copy-json').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText($('#raw-json').textContent);
     $('#copy-json').textContent = '已复制 ✓'; setTimeout(()=>$('#copy-json').textContent='复制 JSON', 1500);
   } catch { $('#copy-json').textContent = '复制失败'; }
+});
+
+/* ================= 多批复核诊断（48MiB 虚拟内存上限） ================= */
+const rvArea = $('#review-result-area');
+let rvPollTimer = null;
+
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
+    {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function rvStateBadge(state) {
+  const map = { pending:['info','待处理'], sampling:['info','采样中'],
+    sampled:['info','采样完成'], reviewing:['warn','复核中'],
+    sum_ready:['ok','和值已出'], create_failed:['bad','建线程失败'] };
+  const [cls, txt] = map[state] || ['info', state];
+  return `<span class="badge ${cls}">${txt}</span>`;
+}
+function rvMetric(k, v, sub) {
+  return `<div class="metric"><div class="k">${escHtml(k)}</div>
+    <div class="v">${v == null || v === '' ? '—' : escHtml(v)}${sub ? ` <small>${escHtml(sub)}</small>` : ''}</div></div>`;
+}
+function rvCheckBadge(ok, label) {
+  return `<span class="badge ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✗'} ${escHtml(label)}</span>`;
+}
+function rvBatchTable(batches) {
+  const rows = (batches || []).map(b => `<tr>
+    <td><b>第 ${b.batch} 批</b></td>
+    <td class="mono">${(b.values || []).map(escHtml).join(', ')}</td>
+    <td class="mono">${b.sum == null ? '<span class="muted">—</span>' : escHtml(b.sum)}
+      ${b.sum_matches_expected === false ? ' <span class="badge bad">和值不符</span>' : ''}</td>
+    <td>${rvStateBadge(b.state)}</td>
+    <td class="mono">${b.sample_duration_ms == null ? '—' : b.sample_duration_ms + ' ms'}</td>
+    <td class="mono">${b.review_duration_ms == null ? '—' : b.review_duration_ms + ' ms'}</td>
+    <td class="mono muted">${b.review_tid ? 'TID ' + b.review_tid
+      : (b.create_errno != null ? 'errno ' + b.create_errno : '—')}</td>
+  </tr>`).join('');
+  return `<table><thead><tr><th>批次</th><th>4 个帧值</th><th>和值</th>
+    <th>状态</th><th>采样实测</th><th>复核实测</th><th>线程</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+function renderReviewError(d) {
+  if (rvPollTimer) { clearInterval(rvPollTimer); rvPollTimer = null; }
+  rvArea.innerHTML = `<section class="panel"><div class="verdict impossible" style="margin:0">
+    <h3>多批复核请求失败</h3><div>${escHtml(d.message || JSON.stringify(d))}</div></div></section>`;
+  const btn = $('#rv-run-btn'); btn.disabled = false; btn.textContent = '运行多批复核诊断';
+}
+function renderReviewLive(s) {
+  const c = s.counts || {};
+  const mem = s.memory || {};
+  const cur = mem.current || {};
+  const peak = mem.peak || {};
+  const phaseMap = { starting:['info','启动中'], sampling:['info','采样中'],
+    sampling_complete:['info','8 批采完'], reviewing:['warn','慢复核在途'],
+    failed:['bad','出现失败'], error:['bad','运行错误'] };
+  const [pc, pt] = phaseMap[s.status] || ['info', s.status];
+  rvArea.innerHTML = `<section class="panel">
+    <h2>多批复核 run
+      <span class="tag mono">${escHtml(s.round_id)}</span>
+      <span class="badge ${pc}">${pt}</span>
+      <span style="flex:1"></span>
+      <button class="ghost" id="rv-stop-poll">停止刷新</button></h2>
+    <div class="metrics">
+      ${rvMetric('已出和值', c.sum_ready ?? 0, '/ 8')}
+      ${rvMetric('复核中', c.reviewing ?? 0)}
+      ${rvMetric('采样完成待复核', c.sampled ?? 0)}
+      ${rvMetric('失败批次', c.create_failed ?? 0)}
+      ${rvMetric('当前虚拟内存', cur.vsz_mib, 'MiB / 上限 ' + (mem.limit_mib ?? 48))}
+      ${rvMetric('当前驻留内存', cur.rss_mib, 'MiB')}
+      ${rvMetric('当前存活线程', cur.threads_alive, '条')}
+      ${rvMetric('虚拟内存峰值', peak.peak_vsz_mib, 'MiB')}
+    </div>
+    <div style="margin-top:12px">${rvBatchTable(s.batches)}</div>
+    <div class="muted" style="font-size:12px;margin-top:8px">
+      每 120 ms 自动轮询 <code>GET /api/runs/${escHtml(s.round_id)}</code> …</div>
+  </section>`;
+  $('#rv-stop-poll').addEventListener('click', () => {
+    if (rvPollTimer) { clearInterval(rvPollTimer); rvPollTimer = null; }
+  });
+}
+function renderReviewReport(r) {
+  if (rvPollTimer) { clearInterval(rvPollTimer); rvPollTimer = null; }
+  const btn = $('#rv-run-btn'); btn.disabled = false; btn.textContent = '运行多批复核诊断';
+  const asIs = r.lifecycle === 'as_is';
+  const stMap = { failure_reproduced:['bad','原样缺陷已复现'],
+    completed_all_sums:['ok','8 批和值齐全'],
+    completed_with_anomalies:['warn','完成但存在异常'] };
+  const [sc, stt] = stMap[r.status] || ['info', r.status];
+  const fs = r.first_failure;
+  const api = (fs && fs.api_measured) || r.failure_snapshot || {};
+  const checks = (fs && fs.checks) || {};
+  const mem = r.memory || {};
+  const proc = r.process || {};
+  const crit = r.criteria || {};
+  let failureBlock = '';
+  if (asIs && fs) {
+    failureBlock = `<div class="verdict impossible">
+      <h3>首个失败批号：第 ${r.first_failed_batch} 批
+        <span class="muted" style="font-size:13px">pthread_create errno=${fs.errno}
+        ${escHtml(fs.error || '')}</span></h3>
+      <div class="metrics">
+        ${rvMetric('存活线程（失败当时）', api.threads_alive, '条 · 阈值 ≤ 3')}
+        ${rvMetric('驻留内存 RSS', api.rss_mib, 'MiB · 阈值 < 16')}
+        ${rvMetric('虚拟内存 VSZ', api.vsz_mib, 'MiB · 阈值 > 36 且 ≤ 48')}
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+        ${rvCheckBadge(checks.threads_le_3, '存活线程 ≤ 3')}
+        ${rvCheckBadge(checks.rss_lt_16_mib, 'RSS < 16 MiB')}
+        ${rvCheckBadge(checks.vsz_gt_36_mib, 'VSZ > 36 MiB')}
+        ${rvCheckBadge(checks.vsz_at_or_below_48_mib_cap, 'VSZ ≤ 48 MiB')}
+        ${rvCheckBadge(checks.api_sample_metrics_consistent, 'API 与 ELF 实测一致')}
+      </div></div>`;
+  }
+  const critItems = Object.entries(crit)
+    .filter(([, v]) => typeof v === 'boolean')
+    .map(([k, v]) => rvCheckBadge(v, k)).join('');
+  rvArea.innerHTML = `<section class="panel">
+    <h2>多批复核报告
+      <span class="tag mono">${escHtml(r.round_id)}</span>
+      <span class="badge ${sc}">${stt}</span>
+      <span class="badge info">${escHtml(r.lifecycle)}</span>
+      <span style="flex:1"></span>
+      <button class="ghost" id="rv-copy-json">复制 JSON</button></h2>
+    <div class="metrics">
+      ${rvMetric('采样总耗时', r.sampling && r.sampling.total_ms, 'ms · 预算 500')}
+      ${rvMetric('已出和值批次', Object.keys(r.sums || {}).length, '/ 8')}
+      ${rvMetric('虚拟内存峰值', mem.peak_vsz_mib, 'MiB · 上限 ' + ((r.parameters || {}).vmem_limit_mib ?? 48))}
+      ${rvMetric('驻留峰值', mem.peak_rss_mib, 'MiB')}
+      ${rvMetric('ELF 退出码', proc.exit_code)}
+      ${rvMetric('残留进程', proc.residual_process_count, '个')}
+    </div>
+    ${failureBlock}
+    <div class="verdict ${asIs ? 'impossible' : 'free'}">
+      <h3>${asIs ? '原样试跑结论' : '稳态试跑结论'}</h3>
+      <div>${escHtml((r.verdict || {}).conclusion_zh || '')}</div>
+      <div class="muted" style="margin-top:8px;font-size:12px">
+        根因：${escHtml((r.verdict || {}).root_cause_zh || '')}</div>
+    </div>
+    <h2 style="margin-top:18px">逐批结果</h2>
+    ${rvBatchTable(r.batches)}
+    <h2 style="margin-top:18px">判定项（criteria）</h2>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">${critItems}</div>
+    <details style="margin-top:14px"><summary class="muted" style="cursor:pointer">查看原始 JSON</summary>
+      <pre class="json">${escHtml(JSON.stringify(r, null, 2))}</pre></details>
+  </section>`;
+  $('#rv-copy-json').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(r, null, 2));
+      const b = $('#rv-copy-json'); b.textContent = '已复制 ✓';
+      setTimeout(() => b.textContent = '复制 JSON', 1500);
+    } catch (e) { /* 剪贴板不可用时忽略 */ }
+  });
+}
+
+$('#rv-preset-group').addEventListener('change', () => {
+  const v = document.querySelector('input[name=rvpreset]:checked').value;
+  if (v === 'as_is') {
+    $('#rv-sample-ms').value = 10; $('#rv-review-ms').value = 5;
+    $('#rv-vmem-mib').value = 48; $('#rv-lifecycle').value = 'as_is';
+  } else if (v === 'steady') {
+    $('#rv-sample-ms').value = 30; $('#rv-review-ms').value = 150;
+    $('#rv-vmem-mib').value = 48; $('#rv-lifecycle').value = 'steady';
+  }
+});
+
+$('#rv-run-btn').addEventListener('click', async () => {
+  if (rvPollTimer) { clearInterval(rvPollTimer); rvPollTimer = null; }
+  const btn = $('#rv-run-btn');
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> 诊断运行中…';
+  const payload = {
+    sample_ms: Number($('#rv-sample-ms').value) || 10,
+    review_ms: Number($('#rv-review-ms').value) || 5,
+    vmem_limit_mib: Number($('#rv-vmem-mib').value) || 48,
+    lifecycle: $('#rv-lifecycle').value,
+  };
+  try {
+    if (payload.lifecycle === 'steady') {
+      const resp = await fetch('/api/review-runs', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload) });
+      const start = await resp.json();
+      if (!resp.ok) { renderReviewError(start); return; }
+      renderReviewLive(start);
+      const rid = start.round_id;
+      let polls = 0;
+      rvPollTimer = setInterval(async () => {
+        polls += 1;
+        try {
+          const rr = await fetch(`/api/runs/${encodeURIComponent(rid)}`);
+          const d = await rr.json();
+          if (d.kind === 'review_batches_report') { renderReviewReport(d); return; }
+          if (d.status === 'error' || d.error) { renderReviewError(d); return; }
+          renderReviewLive(d);
+          if (polls > 250) { renderReviewError({ message: '轮询超时（>30s）' }); }
+        } catch (e) { /* 单次轮询失败继续 */ }
+      }, 120);
+    } else {
+      const resp = await fetch('/api/review-diagnose', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload) });
+      const r = await resp.json();
+      if (!resp.ok) renderReviewError(r);
+      else renderReviewReport(r);
+    }
+  } catch (e) {
+    renderReviewError({ message: String(e) });
+  }
 });
 
 loadCores();

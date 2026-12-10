@@ -25,23 +25,23 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==================================================================="
-echo "[1/5] 编译 ELF 样例"
+echo "[1/6] 编译 ELF 样例"
 echo "==================================================================="
 bash scripts/build_sample.sh gcc
 
 echo "==================================================================="
-echo "[2/5] unittest 端到端套件"
+echo "[2/6] unittest 端到端套件"
 echo "==================================================================="
 python3 -m unittest discover -s tests -v
 
 echo "==================================================================="
-echo "[3/5] CLI 两种模式实跑 + 契约校验"
+echo "[3/6] CLI 两种模式实跑 + 契约校验"
 echo "==================================================================="
 python3 -m service.cli --mode both --quiet > "$WORK/both.json" 2>"$WORK/cli.err"
 python3 scripts/check_report.py "$WORK/both.json"
 
 echo "==================================================================="
-echo "[4/5] 启动 HTTP API 并 curl 验证"
+echo "[4/6] 启动 HTTP API 并 curl 验证"
 echo "==================================================================="
 python3 -m service.server --host 127.0.0.1 --port "$PORT" \
     >"$WORK/server.log" 2>&1 &
@@ -75,7 +75,7 @@ curl -sf "http://127.0.0.1:$PORT/api/diagnose?mode=main_only" > "$WORK/http_get.
 python3 scripts/check_report.py "$WORK/http_get.json" | head -1
 
 echo "==================================================================="
-echo "[5/5] 单核亲和性实例：必须报告无法试跑"
+echo "[5/6] 单核亲和性实例：必须报告无法试跑"
 echo "==================================================================="
 if command -v taskset >/dev/null 2>&1; then
   taskset -c 0 python3 -m service.server --host 127.0.0.1 --port "$PORT_ONE" \
@@ -100,6 +100,23 @@ PY
 else
   echo "taskset 不可用，跳过单核实例验证（单元测试中已覆盖亲和性收缩路径）"
 fi
+
+echo "==================================================================="
+echo "[6/6] 多批复核诊断：CLI 两条标准 trial + HTTP 全流程"
+echo "==================================================================="
+# 6a. CLI 原样试跑（10/5）：48MiB 上限下复现首个失败批号与实测阈值
+python3 -m service.review_cli --profile as_is --quiet \
+    > "$WORK/review_asis.json" 2>"$WORK/review_asis.err"
+python3 scripts/check_review_report.py "$WORK/review_asis.json"
+
+# 6b. CLI 稳态试跑（30/150）：8 批和值齐全、采样≤500ms、峰值≤48MiB
+python3 -m service.review_cli --profile steady --quiet \
+    > "$WORK/review_steady.json" 2>"$WORK/review_steady.err"
+python3 scripts/check_review_report.py "$WORK/review_steady.json"
+
+# 6c. 对步骤 4 起的主 API 实例跑 HTTP 全流程校验
+#     （as_is 同步断言 + steady 异步 round_id/进度/并发 /api/diagnose）
+python3 scripts/verify_review_api.py --base-url "http://127.0.0.1:$PORT"
 
 echo ""
 echo "==================================================================="
