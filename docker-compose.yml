@@ -1,0 +1,17 @@
+services:
+  recorder-diagnostic:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: recorder-diagnostic:1.0.0
+    container_name: recorder-diagnostic
+    ports:
+      - "8080:8080"
+    # 诊断每轮需要至少两个可用逻辑核（旧核 + 新核）。
+    # 不要用 cpuset / cpus 把容器限制到单核，否则 API 会如实返回“无法试跑”。
+    init: true
+    restart: unless-stopped
+    environment:
+      - RECORDER_ELF=/app/sample/recorder
+      - HOST=0.0.0.0
+      - PORT=8080

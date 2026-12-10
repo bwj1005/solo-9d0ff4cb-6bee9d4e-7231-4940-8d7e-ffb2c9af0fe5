@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>录波台换核诊断 API</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2330; --line: #2d333b;
+    --txt: #e6edf3; --muted: #9aa7b4; --accent: #4493f8; --accent2: #2f81f7;
+    --ok: #3fb950; --warn: #d29922; --bad: #f85149; --new: #a371f7;
+    --mono: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt);
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    font-size: 14px; line-height: 1.55; }
+  header { padding: 18px 28px; border-bottom:1px solid var(--line);
+    background: linear-gradient(180deg,#11161d,#0d1117); display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+  header h1 { font-size: 19px; margin:0; letter-spacing:.5px; }
+  header .sub { color:var(--muted); font-size:13px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--muted); display:inline-block; }
+  .dot.ok { background:var(--ok); box-shadow:0 0 8px var(--ok); }
+  .dot.bad { background:var(--bad); box-shadow:0 0 8px var(--bad); }
+  main { max-width: 1180px; margin: 0 auto; padding: 22px 28px 60px; }
+  .grid { display:grid; gap:16px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:18px 20px; }
+  .panel h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; gap:8px; }
+  .panel h2 .tag { font-size:11px; color:var(--muted); font-weight:400; font-family:var(--mono); }
+  .controls { display:flex; gap:14px; flex-wrap:wrap; align-items:flex-end; }
+  .field { display:flex; flex-direction:column; gap:6px; }
+  .field label { font-size:12px; color:var(--muted); }
+  select, input[type=number] { background:var(--panel2); color:var(--txt); border:1px solid var(--line);
+    border-radius:7px; padding:8px 10px; font-size:14px; font-family:var(--mono); min-width:120px; }
+  select:focus, input:focus { outline:none; border-color:var(--accent); }
+  .radio-group { display:flex; gap:8px; }
+  .radio-group label { border:1px solid var(--line); background:var(--panel2); border-radius:8px;
+    padding:8px 14px; cursor:pointer; user-select:none; font-size:13px; }
+  .radio-group input { display:none; }
+  .radio-group label:has(input:checked) { border-color:var(--accent); background:#16233a; color:#cfe3ff; }
+  button.primary { background:var(--accent2); color:#fff; border:0; border-radius:8px; padding:10px 26px;
+    font-size:15px; font-weight:600; cursor:pointer; }
+  button.primary:disabled { opacity:.55; cursor:wait; }
+  button.ghost { background:transparent; color:var(--muted); border:1px solid var(--line); border-radius:7px;
+    padding:6px 12px; font-size:12px; cursor:pointer; }
+  button.ghost:hover { color:var(--txt); border-color:var(--muted); }
+  .cores { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+  .cpu { display:inline-flex; align-items:center; justify-content:center; min-width:34px; padding:2px 8px;
+    border-radius:6px; background:var(--panel2); border:1px solid var(--line); font-family:var(--mono);
+    font-size:12px; color:var(--muted); }
+  .cpu.old { background:#3d2b12; border-color:var(--warn); color:#ffd98a; }
+  .cpu.new { background:#2a1f45; border-color:var(--new); color:#d6bcff; }
+  .cpu.mono { background:#102a16; border-color:var(--ok); color:#a6f0b8; }
+  .cpu.zero { background:#2b1416; border-color:var(--bad); color:#ffb4ae; }
+  table { width:100%; border-collapse:collapse; margin-top:6px; }
+  th, td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--line); vertical-align:middle; }
+  th { font-size:12px; color:var(--muted); font-weight:500; }
+  td .role { font-weight:600; }
+  td .tid { color:var(--muted); font-family:var(--mono); font-size:12px; margin-left:6px; }
+  .arrow { color:var(--muted); padding:0 8px; }
+  .frames { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+  .frame { width:52px; padding:8px 0; text-align:center; border-radius:8px; border:1px solid var(--line);
+    background:var(--panel2); font-family:var(--mono); position:relative; }
+  .frame .n { font-size:15px; font-weight:700; }
+  .frame .d { font-size:10px; color:var(--muted); margin-top:2px; }
+  .frame.done { border-color:var(--ok); background:#102a16; }
+  .frame.done .n::after { content:"✓"; color:var(--ok); margin-left:3px; font-size:11px; }
+  .frame.f4 { border-color:var(--warn); box-shadow:0 0 0 1px rgba(210,153,34,.25); }
+  .badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; }
+  .badge.ok { background:rgba(63,185,80,.15); color:var(--ok); border:1px solid rgba(63,185,80,.4); }
+  .badge.bad { background:rgba(248,81,73,.13); color:var(--bad); border:1px solid rgba(248,81,73,.4); }
+  .badge.warn { background:rgba(210,153,34,.14); color:var(--warn); border:1px solid rgba(210,153,34,.4); }
+  .badge.info { background:rgba(68,147,248,.13); color:#7cb7ff; border:1px solid rgba(68,147,248,.4); }
+  .verdict { border-radius:10px; padding:16px 18px; margin-top:14px; border:1px solid; }
+  .verdict.free { background:rgba(63,185,80,.08); border-color:rgba(63,185,80,.45); }
+  .verdict.keep { background:rgba(210,153,34,.08); border-color:rgba(210,153,34,.45); }
+  .verdict.impossible { background:rgba(248,81,73,.08); border-color:rgba(248,81,73,.45); }
+  .verdict h3 { margin:0 0 6px; font-size:16px; }
+  .metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-top:6px; }
+  .metric { background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:10px 14px; }
+  .metric .k { font-size:12px; color:var(--muted); }
+  .metric .v { font-size:20px; font-family:var(--mono); margin-top:2px; }
+  .metric .v small { font-size:12px; color:var(--muted); }
+  .round-card { border:1px solid var(--line); border-radius:12px; padding:0; overflow:hidden; margin-bottom:22px; }
+  .round-head { padding:14px 20px; background:var(--panel2); display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+  .round-head .title { font-size:16px; font-weight:700; }
+  .round-body { padding:18px 20px; }
+  pre.json { background:#0a0e14; border:1px solid var(--line); border-radius:8px; padding:14px;
+    overflow:auto; max-height:420px; font-family:var(--mono); font-size:12px; color:#c9d4e0; }
+  .muted { color:var(--muted); }
+  .hidden { display:none !important; }
+  .spinner { display:inline-block; width:14px; height:14px; border:2px solid rgba(255,255,255,.35);
+    border-top-color:#fff; border-radius:50%; animation:spin .8s linear infinite; vertical-align:-2px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .warn-line { color:var(--warn); font-size:13px; margin-top:8px; }
+  footer { color:var(--muted); font-size:12px; text-align:center; padding:10px 0 30px; }
+  code { font-family:var(--mono); background:var(--panel2); padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎛️ 录波台 · 主线程换核诊断</h1>
+  <span class="sub">自有 Linux ELF 样例实跑 · sched_setaffinity / sched_getaffinity 实测</span>
+  <span style="flex:1"></span>
+  <span id="svc-dot" class="dot"></span><span id="svc-status" class="sub">检查服务中…</span>
+</header>
+
+<main>
+  <section class="panel grid" style="margin-bottom:16px">
+    <h2>试跑参数 <span class="tag">POST /api/diagnose</span></h2>
+    <div class="controls">
+      <div class="field">
+        <label>迁移方式（本轮）</label>
+        <div class="radio-group" id="mode-group">
+          <label><input type="radio" name="mode" value="main_only">只迁主线程</label>
+          <label><input type="radio" name="mode" value="group">整组迁移</label>
+          <label><input type="radio" name="mode" value="both" checked>两种各跑一轮</label>
+        </div>
+      </div>
+      <div class="field">
+        <label>旧核（留空=随机选）</label>
+        <select id="old-cpu"><option value="">随机</option></select>
+      </div>
+      <div class="field">
+        <label>新核（留空=随机选）</label>
+        <select id="new-cpu"><option value="">随机</option></select>
+      </div>
+      <div class="field">
+        <label>第 4 帧时长 ms</label>
+        <input type="number" id="frame4-ms" value="200" min="10" max="5000" step="10">
+      </div>
+      <div class="field">
+        <label>第 4 帧内发起偏移 ms</label>
+        <input type="number" id="offset-ms" value="25" min="0" max="199" step="5">
+      </div>
+      <div class="field">
+        <button class="primary" id="run-btn">开始诊断</button>
+      </div>
+    </div>
+    <div>
+      <div class="muted" style="font-size:12px;margin-top:12px">服务实测可用逻辑核（API 进程亲和性）：<span id="cores-count"></span></div>
+      <div class="cores" id="cores-list"></div>
+    </div>
+  </section>
+
+  <section id="result-area"></section>
+
+  <section class="panel hidden" id="raw-panel">
+    <h2>原始 JSON 报告
+      <span class="tag" id="raw-title"></span>
+      <span style="flex:1"></span>
+      <button class="ghost" id="copy-json">复制 JSON</button>
+    </h2>
+    <pre class="json" id="raw-json"></pre>
+  </section>
+</main>
+
+<footer>
+  诊断服务仅使用 Python 标准库 · ELF 样例源码 <code>sample/recorder_sample.c</code> ·
+  启动：<code>docker compose up --build</code> 或 <code>python3 -m service.server</code>
+</footer>
+
+<script>
+const $ = (s, el=document) => el.querySelector(s);
+const $$ = (s, el=document) => Array.from(el.querySelectorAll(s));
+
+function cpuChips(list, cls) {
+  if (!list || !list.length) return '<span class="muted">无</span>';
+  return list.map(c => `<span class="cpu ${cls||''}">CPU${c}</span>`).join('');
+}
+function affCell(before, after, oldCpu, newCpu) {
+  const b = (before||[]).map(c => `<span class="cpu ${c===oldCpu?'old':''}">CPU${c}</span>`).join('');
+  const a = (after||[]).map(c => `<span class="cpu ${c===newCpu?'new':(c===oldCpu?'old':'')}">CPU${c}</span>`).join('');
+  return `<td>${b}</td><td class="arrow">→</td><td>${a}</td>`;
+}
+
+function renderFrames(frames) {
+  const f4 = frames.frame4 || {};
+  return `<div class="frames">` + frames.expected.map(f => {
+    const done = (frames.completed||[]).includes(f);
+    const tl = (frames.timeline||[]).find(t => t.frame === f) || {};
+    const cls = ['frame', done?'done':'', f===4?'f4':''].join(' ');
+    const dur = tl.duration_ms != null ? (f===4 ? tl.duration_ms.toFixed(0)+'ms' : tl.duration_ms.toFixed(0)+'ms') : '';
+    return `<div class="${cls}" title="帧 ${f}${tl.duration_ms?('，实测 '+tl.duration_ms.toFixed(1)+'ms'):''}">
+      <div class="n">${f}</div><div class="d">${dur}</div></div>`;
+  }).join('') + `</div>
+  <div style="margin-top:10px">
+    实际完成帧号：<code>[${(frames.completed||[]).join(', ')}]</code>
+    ${frames.in_order ? '<span class="badge ok">按序</span>' : '<span class="badge bad">乱序</span>'}
+    ${frames.each_once ? '<span class="badge ok">每帧一次</span>' : '<span class="badge bad">重复/缺失</span>'}
+    &nbsp; 确认时第 4 帧是否完成：
+    ${f4.completed_at_confirmation ? '<span class="badge bad">已完成</span>'
+      : '<span class="badge ok">未完成（仍在 200ms 处理窗口内）</span>'}
+    <span class="muted" style="margin-left:8px">第4帧实测 ${f4.measured_duration_ms?.toFixed(1)} ms</span>
+  </div>`;
+}
+
+function renderRound(r, idx) {
+  if (!r.runnable) return renderImpossible(r);
+  const c = r.cores, t = r.threads, m = r.migration, f = r.frames, v = r.verdict;
+  const free = v.old_core_can_be_freed;
+  const modeLabel = r.mode === 'main_only' ? '只迁主线程' : '整组迁移';
+  const gateRows = (m.gate_samples||[]).map((s,i) =>
+    `#${i+1} @${s.at_monotonic_ns} ` + Object.entries(s.affinity).map(([k,a])=>`${k}=${JSON.stringify(a)}`).join(' ')).join('<br>');
+  return `
+  <div class="round-card">
+    <div class="round-head">
+      <span class="title">第 ${idx} 轮 · ${modeLabel}</span>
+      <span class="badge info">round ${r.round_id}</span>
+      <span class="cpu old">旧核 CPU${c.old_cpu}</span>
+      <span class="arrow">→</span>
+      <span class="cpu new">新核 CPU${c.new_cpu}</span>
+      <span style="flex:1"></span>
+      <span class="badge ${m.confirmed?'ok':'bad'}">${m.confirmed?'换核已确认':'未确认'}</span>
+      <span class="muted" style="font-size:12px">总耗时 ${r.duration_total_ms?.toFixed(0)} ms</span>
+    </div>
+    <div class="round-body">
+      <div class="metrics">
+        <div class="metric"><div class="k">发起 → 确认耗时</div>
+          <div class="v">${m.elapsed_init_to_confirm_ms}<small> ms</small></div></div>
+        <div class="metric"><div class="k">确认轮询次数（2ms/次）</div>
+          <div class="v">${m.gate_polls}<small> 次</small></div></div>
+        <div class="metric"><div class="k">进入第4帧后发起偏移</div>
+          <div class="v">${m.migrate_offset_into_frame4_ms?.toFixed(1)}<small> ms</small></div></div>
+        <div class="metric"><div class="k">确认 → 复核线程创建</div>
+          <div class="v">${m.elapsed_confirm_to_review_created_ms?.toFixed(2)}<small> ms</small></div></div>
+      </div>
+
+      <h2 style="margin:18px 0 4px">线程实测允许核（API 经 sched_getaffinity(TID) 独立测量）</h2>
+      <table>
+        <thead><tr><th>线程</th><th>换核前允许核</th><th></th><th>换核后（确认时刻）允许核</th><th>新建/收尾说明</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><span class="role">主线程</span><span class="tid">TID ${t.main.tid}</span></td>
+            ${affCell(t.main.affinity_before, t.main.affinity_after, c.old_cpu, c.new_cpu)}
+            <td class="muted">${r.mode==='main_only'||r.mode==='group' ? '本轮迁移目标' : ''}；收尾 ${cpuChips(t.main.affinity_final)}</td>
+          </tr>
+          <tr>
+            <td><span class="role">采样线程</span><span class="tid">TID ${t.sampler.tid}</span></td>
+            ${affCell(t.sampler.affinity_before, t.sampler.affinity_after, c.old_cpu, c.new_cpu)}
+            <td class="muted">同一线程按序完成 1~8 帧；${r.mode==='group'?'本轮迁移目标':'不迁移，留在旧核'}</td>
+          </tr>
+          <tr>
+            <td><span class="role">复核线程</span><span class="tid">TID ${t.review.tid}</span></td>
+            <td colspan="3">新建时实测：${cpuChips(t.review.affinity_at_create,
+                t.review.affinity_at_create.length===1 && t.review.affinity_at_create[0]===c.new_cpu ? 'new' : 'old')}
+              <span class="muted">（ELF 自报 ${JSON.stringify(t.review.affinity_self_reported)}，由采样线程在确认后创建）</span></td>
+            <td class="muted">收尾 ${cpuChips(t.review.affinity_final)}</td>
+          </tr>
+        </tbody>
+      </table>
+      <details style="margin-top:8px"><summary class="muted" style="cursor:pointer;font-size:12px">确认闸门逐次实测样本</summary>
+        <pre class="json" style="max-height:180px">${gateRows}</pre></details>
+
+      <h2 style="margin:18px 0 4px">帧执行情况（同一采样线程，第 1～8 帧按序、每帧一次）</h2>
+      ${renderFrames(f)}
+
+      <div class="verdict ${free?'free':'keep'}">
+        <h3>${free ? '✅ 旧核 CPU'+c.old_cpu+' 已可腾给别的工位' : '⚠️ 旧核 CPU'+c.old_cpu+' 仍被占用，不能腾给别的工位'}</h3>
+        <div>${v.conclusion_zh}</div>
+        <div class="muted" style="margin-top:6px;font-size:12px">
+          收尾仍在旧核上的线程：${v.threads_still_on_old.length ? v.threads_still_on_old.join(', ') : '无'}；
+          在新核上的线程：${v.threads_on_new.join(', ')}。
+          API 实测与 ELF 自报亲和性交叉核对：
+          <span class="badge ${r.cross_check.api_vs_sample_affinity_match?'ok':'bad'}">${r.cross_check.api_vs_sample_affinity_match?'一致':'不一致'}</span>
+          ELF 退出码 ${r.cross_check.exit_code}
+        </div>
+      </div>
+      ${(r.warnings||[]).length ? `<div class="warn-line">⚠ ${r.warnings.join('；')}</div>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderImpossible(r) {
+  return `<section class="panel">
+    <div class="verdict impossible" style="margin-top:0">
+      <h3>🚫 无法试跑：可用逻辑核不足两个</h3>
+      <div>${r.message_zh || '当前可用逻辑核少于 2 个，无法选择旧核与新核。'}</div>
+      <div class="muted" style="margin-top:8px">available_cpus = ${JSON.stringify(r.available_cpus)}（count=${r.available_count}，需要 ≥ ${r.required_cpu_count}）</div>
+    </div>
+  </section>`;
+}
+
+function render(data) {
+  const area = $('#result-area');
+  $('#raw-json').textContent = JSON.stringify(data, null, 2);
+  $('#raw-panel').classList.remove('hidden');
+  $('#raw-title').textContent = data.mode === 'both' ? 'aggregate / both' : (data.round_id || data.status || '');
+
+  if (data.runnable === false) { area.innerHTML = renderImpossible(data); return; }
+  if (data.mode === 'both' && data.rounds) {
+    area.innerHTML = data.rounds.map((r,i) => renderRound(r, i+1)).join('');
+  } else {
+    area.innerHTML = renderRound(data, 1);
+  }
+}
+
+async function loadCores() {
+  try {
+    const d = await (await fetch('/api/cores')).json();
+    $('#cores-count').textContent = `${d.available_count} 个（主机逻辑核 ${d.host_logical_cpus}）`;
+    $('#cores-list').innerHTML = d.available_cpus.map(c => `<span class="cpu">${c}</span>`).join('');
+    for (const sel of ['#old-cpu','#new-cpu']) {
+      const el = $(sel);
+      d.available_cpus.forEach(c => {
+        const o = document.createElement('option'); o.value=c; o.textContent='CPU'+c; el.appendChild(o);
+      });
+    }
+    const h = await (await fetch('/api/health')).json();
+    const dot = $('#svc-dot'), st = $('#svc-status');
+    if (h.status==='ok' && h.elf_sample?.exists) {
+      dot.className = 'dot ok';
+      st.textContent = `服务正常 · ELF ${h.elf_sample.elf_class}/${h.elf_sample.elf_machine} sha256=${(h.elf_sample.sha256||'').slice(0,12)}…`;
+    } else {
+      dot.className = 'dot bad'; st.textContent = '服务或 ELF 异常';
+    }
+  } catch (e) {
+    $('#svc-dot').className = 'dot bad';
+    $('#svc-status').textContent = '无法连接 API：' + e;
+  }
+}
+
+$('#run-btn').addEventListener('click', async () => {
+  const mode = $('input[name=mode]:checked').value;
+  const body = { mode, frame4_ms: Number($('#frame4-ms').value)||200,
+                 migrate_offset_ms: Number($('#offset-ms').value)||25 };
+  const oldV = $('#old-cpu').value, newV = $('#new-cpu').value;
+  if (oldV !== '') body.old_cpu = Number(oldV);
+  if (newV !== '') body.new_cpu = Number(newV);
+  const btn = $('#run-btn');
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> 诊断运行中（约 0.4~1s/轮）…';
+  try {
+    const resp = await fetch('/api/diagnose', { method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    const data = await resp.json();
+    render(data);
+    $('#result-area').scrollIntoView({behavior:'smooth', block:'start'});
+  } catch (e) {
+    $('#result-area').innerHTML = `<section class="panel"><div class="verdict impossible" style="margin:0">
+      <h3>请求失败</h3><div>${e}</div></div></section>`;
+  } finally {
+    btn.disabled = false; btn.textContent = '开始诊断';
+  }
+});
+
+$('#copy-json').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('#raw-json').textContent);
+    $('#copy-json').textContent = '已复制 ✓'; setTimeout(()=>$('#copy-json').textContent='复制 JSON', 1500);
+  } catch { $('#copy-json').textContent = '复制失败'; }
+});
+
+loadCores();
+</script>
+</body>
+</html>

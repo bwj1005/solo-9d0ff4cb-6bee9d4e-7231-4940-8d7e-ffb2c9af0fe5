@@ -1,0 +1,13 @@
+.git
+.gitignore
+**__pycache__/**
+**/*.pyc
+**/*.pyo
+.pytest_cache
+*.log
+/tmp
+# 本地预编译产物不进构建上下文（镜像内由 builder 阶段从源码重新编译）
+sample/recorder
+# 但保留源码与构建脚本
+!sample/recorder_sample.c
+!scripts/
